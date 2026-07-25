@@ -14,6 +14,7 @@ def init_db():
             password_hash BLOB NOT NULL,
             email TEXT UNIQUE,
             bio TEXT DEFAULT '',
+            is_admin INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             last_login TIMESTAMP
         )
@@ -54,6 +55,20 @@ def get_db():
     conn.row_factory = sqlite3.Row  # lets us access columns by name, not just index
     try:
         yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def create_admin_user(username, password_hash):
+    """Create or promote a user to admin."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(
+            "UPDATE users SET is_admin = 1 WHERE username = ?",
+            (username,)
+        )
         conn.commit()
     finally:
         conn.close()

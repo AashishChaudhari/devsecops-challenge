@@ -40,6 +40,26 @@ def log_activity(user_id, event, ip=None, user_agent=None):
     except Exception as e:
         log.error("activity_log_failed", error=str(e))
 
+def admin_required(f):
+    """Decorator that requires admin role."""
+    from functools import wraps
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if "user_id" not in session:
+            return redirect(url_for("login_page"))
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT is_admin FROM users WHERE id = ?",
+                (session["user_id"],)
+            ).fetchone()
+        if not row or not row["is_admin"]:
+            log.warning("unauthorized_admin_access",
+                user_id=session["user_id"],
+                ip=request.remote_addr
+            )
+            return {"error": "Admin access required"}, 403
+        return f(*args, **kwargs)
+    return decorated_function
 
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.wsgi_app = SecurityHeadersMiddleware(app.wsgi_app)
@@ -301,21 +321,33 @@ def handle_rate_limit(e):
 def dashboard():
     if "user_id" not in session:
         return redirect(url_for("login_page"))
-    username = escape(session["username"])
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT username, is_admin FROM users WHERE id = ?",
+            (session["user_id"],)
+        ).fetchone()
+
+    username = escape(user["username"])
+    is_admin = user["is_admin"]
     last_active = session.get("last_active", "Unknown")
     session_type = "Persistent (30 days)" if session.permanent else "Session only"
+    admin_link = '<p><a href="/admin">⚙️dmin dashboard</a></p>' if is_admin else ""
+
     return f"""
     <html>
     <head><title>Dashboard</title></head>
     <body style="font-family: sans-serif; max-width: 400px; margin: 80px auto;">
-        <h2>Welcome, {username}!</h2>
+        <h2>Welcome, {username}! 👋</h2>
         <p>You are logged in.</p>
         <p>User ID: {session['user_id']}</p>
         <p>Session type: {session_type}</p>
         <p>Last active: {last_active}</p>
+        {admin_link}
+        <p><a href="/notes">My notes</a></p>
         <p><a href="/change-password">Change password</a></p>
-        <p><a href="/delete-account-page">Delete account</a></p>
         <p><a href="/api/profile">View profile (JSON)</a></p>
+        <p><a href="/delete-account-page">Delete account</a></p>
         <a href="/logout">Log out</a>
     </body>
     </html>
@@ -797,6 +829,175 @@ def api_activity():
         ]
     }, 200
 
+@app.route("/admin")
+@admin_required
+def admin_dashboard():
+    with get_db() as conn:
+        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        total_admins = conn.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()[0]
+        recent_users = conn.execute(
+            """SELECT id, username, email, is_admin, created_at, last_login
+               FROM users ORDER BY created_at DESC LIMIT 10"""
+        ).fetchall()
+        recent_activity = conn.execute(
+            """SELECT a.event, a.ip_address, a.created_at, u.username
+               FROM activity_log a
+               JOIN users u ON a.user_id = u.id
+               ORDER BY a.created_at DESC LIMIT 20"""
+        ).fetchall()
+        total_api_keys = conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
+        total_activity = conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
+
+    users_html = ""
+    for u in recent_users:
+        admin_badge = '<span style="background:#e74c3c;color:white;padding:2px 6px;border-radius:4px;font-size:11px">ADMIN</span>' if u["is_admin"] else ""
+        users_html += f"""
+        <tr>
+            <td>{u['id']}</td>
+            <td>{escape(u['username'])} {admin_badge}</td>
+            <td>{u['email'] or '—'}</td>
+            <td>{u['created_at']}</td>
+            <td>{u['last_login'] or 'Never'}</td>
+            <td>
+                <a href="/admin/users/{u['id']}/toggle-admin"
+                   style="color:#e74c3c;font-size:12px">
+                   {'Revoke admin' if u['is_admin'] else 'Make admin'}
+                </a>
+            </td>
+        </tr>"""
+
+    activity_html = ""
+    for a in recent_activity:
+        color = {
+            "login_success": "#27ae60",
+            "login_failed": "#e74c3c",
+            "password_changed": "#f39c12",
+            "account_deleted": "#e74c3c",
+            "registration_success": "#2980b9"
+        }.get(a["event"], "#666")
+        activity_html += f"""
+        <tr>
+            <td><span style="color:{color}">{a['event']}</span></td>
+            <td>{escape(a['username'])}</td>
+            <td>{a['ip_address'] or '—'}</td>
+            <td>{a['created_at']}</td>
+        </tr>"""
+
+    return f"""
+    <html>
+    <head>
+        <title>Admin Dashboard</title>
+        <style>
+            body {{ font-family: sans-serif; max-width: 1000px; margin: 40px auto; padding: 0 20px; color: #333; }}
+            h1, h2 {{ color: #2d2d2d; }}
+            .stats {{ display: flex; gap: 20px; margin: 20px 0; }}
+            .stat-box {{ background: #f5f5f5; border-radius: 8px; padding: 20px; flex: 1; text-align: center; }}
+            .stat-number {{ font-size: 32px; font-weight: bold; color: #2980b9; }}
+            table {{ width: 100%; border-collapse: collapse; margin-top: 12px; }}
+            th {{ background: #f5f5f5; padding: 8px; text-align: left; border-bottom: 2px solid #ddd; font-size: 13px; }}
+            td {{ padding: 8px; border-bottom: 1px solid #eee; font-size: 13px; }}
+            a {{ color: #2980b9; text-decoration: none; }}
+            .nav {{ margin-bottom: 20px; }}
+        </style>
+    </head>
+    <body>
+        <div class="nav">
+            <a href="/dashboard">← Back to dashboard</a>
+            <span style="margin: 0 10px">|</span>
+            <strong>Admin Dashboard</strong>
+        </div>
+
+        <h1>⚙️ Admin Dashboard</h1>
+
+        <div class="stats">
+            <div class="stat-box">
+                <div class="stat-number">{total_users}</div>
+                <div>Total Users</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number">{total_admins}</div>
+                <div>Admins</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number">{total_api_keys}</div>
+                <div>API Keys</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number">{total_activity}</div>
+                <div>Activity Events</div>
+            </div>
+        </div>
+
+        <h2>Recent Users</h2>
+        <table>
+            <thead>
+                <tr><th>ID</th><th>Username</th><th>Email</th><th>Registered</th><th>Last Login</th><th>Actions</th></tr>
+            </thead>
+            <tbody>{users_html}</tbody>
+        </table>
+
+        <h2>Recent Activity</h2>
+        <table>
+            <thead>
+                <tr><th>Event</th><th>Username</th><th>IP</th><th>Time</th></tr>
+            </thead>
+            <tbody>{activity_html}</tbody>
+        </table>
+    </body>
+    </html>
+    """
+
+@app.route("/admin/users/<int:user_id>/toggle-admin")
+@admin_required
+def toggle_admin(user_id):
+    if user_id == session["user_id"]:
+        return {"error": "Cannot change your own admin status"}, 400
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT username, is_admin FROM users WHERE id = ?",
+            (user_id,)
+        ).fetchone()
+
+    if not row:
+        return {"error": "User not found"}, 404
+
+    new_status = 0 if row["is_admin"] else 1
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET is_admin = ? WHERE id = ?",
+            (new_status, user_id)
+        )
+
+    log.info("admin_toggle",
+        admin_id=session["user_id"],
+        target_user_id=user_id,
+        new_status=new_status,
+        ip=request.remote_addr
+    )
+    log_activity(session["user_id"], "admin_toggle", ip=request.remote_addr)
+    return redirect(url_for("admin_dashboard"))
+
+@app.route("/api/admin/stats")
+@csrf.exempt
+@admin_required
+def api_admin_stats():
+    with get_db() as conn:
+        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        total_api_keys = conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
+        total_activity = conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
+        recent_failed_logins = conn.execute(
+            """SELECT COUNT(*) FROM activity_log
+               WHERE event = 'login_failed'
+               AND created_at > datetime('now', '-24 hours')"""
+        ).fetchone()[0]
+
+    return {
+        "total_users": total_users,
+        "total_api_keys": total_api_keys,
+        "total_activity_events": total_activity,
+        "failed_logins_last_24h": recent_failed_logins
+    }, 200
 
 init_db()
 

@@ -521,3 +521,70 @@ def test_password_validator_weak():
     valid, errors = validate_password_strength("password")
     assert valid is False
     assert len(errors) > 0
+
+def test_admin_dashboard_requires_login(client):
+    response = client.get("/admin")
+    assert response.status_code == 302
+
+def test_admin_dashboard_requires_admin_role(client):
+    client.post("/register", data={
+        "username": "regularuser",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    client.post("/login", data={
+        "username": "regularuser",
+        "password": "SecurePass1!"
+    })
+    response = client.get("/admin")
+    assert response.status_code == 403
+
+def test_admin_api_stats_requires_admin(client):
+    client.post("/register", data={
+        "username": "regularuser2",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    client.post("/login", data={
+        "username": "regularuser2",
+        "password": "SecurePass1!"
+    })
+    response = client.get("/api/admin/stats")
+    assert response.status_code == 403
+
+def test_admin_can_access_dashboard(client):
+    from database import get_db
+    client.post("/register", data={
+        "username": "adminuser",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    with get_db() as conn:
+        conn.execute("UPDATE users SET is_admin = 1 WHERE username = 'adminuser'")
+    client.post("/login", data={
+        "username": "adminuser",
+        "password": "SecurePass1!"
+    })
+    response = client.get("/admin")
+    assert response.status_code == 200
+    assert b"Admin Dashboard" in response.data
+
+def test_admin_api_stats(client):
+    from database import get_db
+    client.post("/register", data={
+        "username": "adminuser2",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    with get_db() as conn:
+        conn.execute("UPDATE users SET is_admin = 1 WHERE username = 'adminuser2'")
+    client.post("/login", data={
+        "username": "adminuser2",
+        "password": "SecurePass1!"
+    })
+    response = client.get("/api/admin/stats")
+    assert response.status_code == 200
+    data = response.get_json()
+    assert "total_users" in data
+    assert "failed_logins_last_24h" in data
+
