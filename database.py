@@ -15,6 +15,8 @@ def init_db():
             email TEXT UNIQUE,
             bio TEXT DEFAULT '',
             is_admin INTEGER DEFAULT 0,
+            totp_secret TEXT,
+            totp_enabled INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             last_login TIMESTAMP
         )

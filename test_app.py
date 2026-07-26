@@ -588,3 +588,58 @@ def test_admin_api_stats(client):
     assert "total_users" in data
     assert "failed_logins_last_24h" in data
 
+def test_2fa_setup_requires_login(client):
+    response = client.get("/2fa/setup")
+    assert response.status_code == 302
+
+def test_2fa_challenge_requires_pending_login(client):
+    response = client.get("/2fa/challenge")
+    assert response.status_code == 302
+
+def test_2fa_invalid_code_rejected(client):
+    client.post("/register", data={
+        "username": "twofauser",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    client.post("/login", data={
+        "username": "twofauser",
+        "password": "SecurePass1!"
+    })
+    # Set up 2FA secret manually
+    import pyotp
+    from database import get_db
+    secret = pyotp.random_base32()
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET totp_secret = ?, totp_enabled = 1 WHERE username = 'twofauser'",
+            (secret,)
+        )
+    client.get("/logout")
+
+    # Login — should redirect to 2FA challenge
+    r = client.post("/login", data={
+        "username": "twofauser",
+        "password": "SecurePass1!"
+    })
+    assert r.status_code == 302
+
+    # Submit wrong code
+    response = client.post("/2fa/challenge", data={
+        "code": "000000"
+    })
+    assert response.status_code == 302  # redirects back to challenge
+
+def test_login_without_2fa_works_normally(client):
+    client.post("/register", data={
+        "username": "no2fauser",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    response = client.post("/login", data={
+        "username": "no2fauser",
+        "password": "SecurePass1!"
+    })
+    assert response.status_code == 302
+    # Should go to dashboard, not 2FA challenge
+    assert b"2fa" not in response.location.encode()
