@@ -8,6 +8,10 @@ import secrets
 import os
 import bcrypt
 import hashlib
+import pyotp
+import qrcode
+import io
+import base64
 from flask_limiter.errors import RateLimitExceeded
 from datetime import timedelta
 from markupsafe import escape
@@ -261,16 +265,28 @@ def login():
         ).fetchone()
 
     if row and bcrypt.checkpw(password.encode("utf-8"), row["password_hash"]):
+
+        # Check if 2FA is enabled
+        with get_db() as conn:
+            user_2fa = conn.execute(
+                "SELECT totp_enabled FROM users WHERE id = ?",
+                (row["id"],)
+            ).fetchone()
+
+        if user_2fa and user_2fa["totp_enabled"]:
+            session["2fa_user_id"] = row["id"]
+            session["2fa_username"] = username
+            session["2fa_remember_me"] = remember_me
+            return redirect(url_for("two_fa_challenge"))
+
         session.clear()
         session["user_id"] = row["id"]
         session["username"] = username
-
         with get_db() as conn:
             conn.execute(
                 "UPDATE users SET last_login = ? WHERE id = ?",
                 (datetime.now(timezone.utc).isoformat(), row["id"])
             )
-
         log.info("login_success",
                  username=username,
                  ip=request.remote_addr,
@@ -282,12 +298,10 @@ def login():
             ip=request.remote_addr,
             user_agent=request.headers.get("User-Agent", "")
         )
-
         if remember_me:
             session.permanent = True
         else:
             session.permanent = False
-
         return redirect(url_for("dashboard"))
 
     log.warning("login_failed",
@@ -324,21 +338,22 @@ def dashboard():
 
     with get_db() as conn:
         user = conn.execute(
-            "SELECT username, is_admin FROM users WHERE id = ?",
+            "SELECT username, is_admin, totp_enabled FROM users WHERE id = ?",
             (session["user_id"],)
         ).fetchone()
-
     username = escape(user["username"])
     is_admin = user["is_admin"]
+    totp_enabled = user["totp_enabled"]
     last_active = session.get("last_active", "Unknown")
     session_type = "Persistent (30 days)" if session.permanent else "Session only"
-    admin_link = '<p><a href="/admin">⚙️dmin dashboard</a></p>' if is_admin else ""
+    admin_link = '<p><a href="/admin">Admin dashboard</a></p>' if is_admin else ""
+    twofa_link = '<p>Two-factor auth: Enabled — <a href="/2fa/disable-page">Disable</a></p>' if totp_enabled else '<p>Two-factor auth: Not enabled — <a href="/2fa/setup">Enable 2FA</a></p>'
 
     return f"""
     <html>
     <head><title>Dashboard</title></head>
     <body style="font-family: sans-serif; max-width: 400px; margin: 80px auto;">
-        <h2>Welcome, {username}! 👋</h2>
+        <h2>Welcome, {username}!</h2>
         <p>You are logged in.</p>
         <p>User ID: {session['user_id']}</p>
         <p>Session type: {session_type}</p>
@@ -347,6 +362,7 @@ def dashboard():
         <p><a href="/notes">My notes</a></p>
         <p><a href="/change-password">Change password</a></p>
         <p><a href="/api/profile">View profile (JSON)</a></p>
+	{twofa_link}
         <p><a href="/delete-account-page">Delete account</a></p>
         <a href="/logout">Log out</a>
     </body>
@@ -998,6 +1014,217 @@ def api_admin_stats():
         "total_activity_events": total_activity,
         "failed_logins_last_24h": recent_failed_logins
     }, 200
+
+@app.route("/2fa/setup")
+def setup_2fa():
+    if "user_id" not in session:
+        return redirect(url_for("login_page"))
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT username, totp_secret, totp_enabled FROM users WHERE id = ?",
+            (session["user_id"],)
+        ).fetchone()
+
+    if user["totp_enabled"]:
+        return redirect(url_for("dashboard"))
+
+    # Generate a new secret if one doesn't exist
+    secret = user["totp_secret"]
+    if not secret:
+        secret = pyotp.random_base32()
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE users SET totp_secret = ? WHERE id = ?",
+                (secret, session["user_id"])
+            )
+
+    # Generate QR code
+    totp = pyotp.TOTP(secret)
+    provisioning_uri = totp.provisioning_uri(
+        name=user["username"],
+        issuer_name="DevSecOps App"
+    )
+
+    qr = qrcode.QRCode(version=1, box_size=6, border=4)
+    qr.add_data(provisioning_uri)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    qr_b64 = base64.b64encode(buffer.getvalue()).decode()
+
+    token = generate_csrf()
+    return f"""
+    <html>
+    <head><title>Set Up 2FA</title></head>
+    <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+        <h2>Set Up Two-Factor Authentication</h2>
+        <p>Scan this QR code with Google Authenticator, Authy, or any TOTP app:</p>
+        <img src="data:image/png;base64,{qr_b64}" style="border:1px solid #ddd;border-radius:8px">
+        <p style="color:#666;font-size:13px">
+            Or enter this code manually:<br>
+            <code style="background:#f5f5f5;padding:4px 8px;border-radius:4px;font-size:14px">{secret}</code>
+        </p>
+        <form action="/2fa/verify-setup" method="post">
+            <input type="hidden" name="csrf_token" value="{token}">
+            <label>Enter the 6-digit code from your app to confirm:</label><br><br>
+            <input type="text" name="code" maxlength="6" required
+                style="width:100%;padding:8px;font-size:20px;letter-spacing:8px;text-align:center;border:1px solid #ddd;border-radius:6px;box-sizing:border-box"><br><br>
+            <button type="submit" style="width:100%;padding:10px;background:#27ae60;color:white;border:none;border-radius:6px;cursor:pointer;font-size:16px">
+                Enable 2FA
+            </button>
+        </form>
+        <p><a href="/dashboard">Cancel</a></p>
+    </body>
+    </html>
+    """
+
+@app.route("/2fa/verify-setup", methods=["POST"])
+@limiter.limit("5 per minute")
+def verify_2fa_setup():
+    if "user_id" not in session:
+        return redirect(url_for("login_page"))
+
+    code = request.form.get("code", "").strip()
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT totp_secret FROM users WHERE id = ?",
+            (session["user_id"],)
+        ).fetchone()
+
+    if not user or not user["totp_secret"]:
+        return {"error": "No 2FA secret found"}, 400
+
+    totp = pyotp.TOTP(user["totp_secret"])
+    if not totp.verify(code, valid_window=1):
+        token = generate_csrf()
+        return f"""
+        <html>
+        <head><title>Invalid Code</title></head>
+        <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+            <h2>Invalid Code</h2>
+            <p style="color:#e74c3c">The code you entered was incorrect. Please try again.</p>
+            <a href="/2fa/setup">← Back to setup</a>
+        </body>
+        </html>
+        """, 400
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET totp_enabled = 1 WHERE id = ?",
+            (session["user_id"],)
+        )
+
+    log.info("2fa_enabled",
+        user_id=session["user_id"],
+        ip=request.remote_addr
+    )
+    log_activity(session["user_id"], "2fa_enabled", ip=request.remote_addr)
+
+    return f"""
+    <html>
+    <head><title>2FA Enabled</title></head>
+    <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+        <h2>Two-Factor Authentication Enabled!</h2>
+        <p>Your account is now protected with 2FA. You'll need your authenticator app every time you log in.</p>
+        <a href="/dashboard">Back to dashboard</a>
+    </body>
+    </html>
+    """
+
+@app.route("/2fa/challenge")
+def two_fa_challenge():
+    if "2fa_user_id" not in session:
+        return redirect(url_for("login_page"))
+
+    token = generate_csrf()
+    return f"""
+    <html>
+    <head><title>Two-Factor Authentication</title></head>
+    <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+        <h2>Two-Factor Authentication</h2>
+        <p>Enter the 6-digit code from your authenticator app:</p>
+        <form action="/2fa/challenge" method="post">
+            <input type="hidden" name="csrf_token" value="{token}">
+            <input type="text" name="code" maxlength="6" required autofocus
+                style="width:100%;padding:12px;font-size:24px;letter-spacing:10px;text-align:center;border:1px solid #ddd;border-radius:6px;box-sizing:border-box"><br><br>
+            <button type="submit" style="width:100%;padding:10px;background:#2980b9;color:white;border:none;border-radius:6px;cursor:pointer;font-size:16px">
+                Verify
+            </button>
+        </form>
+    </body>
+    </html>
+    """
+
+@app.route("/2fa/challenge", methods=["POST"])
+@limiter.limit("5 per minute")
+def verify_2fa_challenge():
+    if "2fa_user_id" not in session:
+        return redirect(url_for("login_page"))
+
+    code = request.form.get("code", "").strip()
+    user_id = session["2fa_user_id"]
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT id, username, totp_secret FROM users WHERE id = ?",
+            (user_id,)
+        ).fetchone()
+
+    if not user:
+        return redirect(url_for("login_page"))
+
+    totp = pyotp.TOTP(user["totp_secret"])
+    if not totp.verify(code, valid_window=1):
+        log.warning("2fa_failed",
+            user_id=user_id,
+            ip=request.remote_addr
+        )
+        return redirect(url_for("two_fa_challenge"))
+
+    # 2FA passed — complete login
+    session.pop("2fa_user_id", None)
+    session.clear()
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+
+    log.info("2fa_login_success",
+        user_id=user["id"],
+        ip=request.remote_addr
+    )
+    log_activity(user["id"], "2fa_login_success", ip=request.remote_addr)
+    return redirect(url_for("dashboard"))
+
+@app.route("/2fa/disable", methods=["POST"])
+@limiter.limit("3 per hour")
+def disable_2fa():
+    if "user_id" not in session:
+        return {"error": "Not logged in"}, 401
+
+    password = request.form.get("password", "")
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM users WHERE id = ?",
+            (session["user_id"],)
+        ).fetchone()
+
+    if not row or not bcrypt.checkpw(password.encode("utf-8"), row["password_hash"]):
+        return {"error": "Incorrect password"}, 401
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE id = ?",
+            (session["user_id"],)
+        )
+
+    log.info("2fa_disabled",
+        user_id=session["user_id"],
+        ip=request.remote_addr
+    )
+    log_activity(session["user_id"], "2fa_disabled", ip=request.remote_addr)
+    return redirect(url_for("dashboard"))
 
 init_db()
 
