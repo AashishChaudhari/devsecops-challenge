@@ -10,6 +10,11 @@ services:
       - DB_PATH=/tmp/app.db
       - FLASK_ENV=production
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - S3_BACKUP_BUCKET=${S3_BACKUP_BUCKET}
+      - BACKUP_RETENTION_DAYS=30
     volumes:
       - app_data:/app/data
     healthcheck:

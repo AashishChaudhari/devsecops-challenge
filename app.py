@@ -944,6 +944,15 @@ def admin_dashboard():
             </div>
         </div>
 
+        <div style="margin:20px 0;padding:16px;border-left:4px solid #f39c12;border-radius:4px;background:#fffbf0">
+            <strong>Database backup</strong>
+            <form action="/api/admin/backup" method="post" style="display:inline;margin-left:12px">
+                <button type="submit" style="padding:6px 14px;background:#f39c12;color:white;border:none;border-radius:4px;cursor:pointer">
+                    Run backup now
+                </button>
+            </form>
+        </div>
+
         <h2>Recent Users</h2>
         <table>
             <thead>
@@ -1225,6 +1234,31 @@ def disable_2fa():
     )
     log_activity(session["user_id"], "2fa_disabled", ip=request.remote_addr)
     return redirect(url_for("dashboard"))
+
+@app.route("/api/admin/backup", methods=["POST"])
+@csrf.exempt
+@admin_required
+def trigger_backup():
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["python3", "backup.py", "backup"],
+            capture_output=True,
+            text=True,
+            timeout=60
+        )
+        if result.returncode == 0:
+            log.info("manual_backup_triggered",
+                user_id=session["user_id"],
+                ip=request.remote_addr
+            )
+            return {"message": "Backup completed successfully", "output": result.stdout}, 200
+        else:
+            return {"error": "Backup failed", "output": result.stderr}, 500
+    except subprocess.TimeoutExpired:
+        return {"error": "Backup timed out"}, 500
+    except Exception as e:
+        return {"error": str(e)}, 500
 
 init_db()
 
