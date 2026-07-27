@@ -643,3 +643,23 @@ def test_login_without_2fa_works_normally(client):
     assert response.status_code == 302
     # Should go to dashboard, not 2FA challenge
     assert b"2fa" not in response.location.encode()
+
+def test_backup_requires_admin(client):
+    client.post("/register", data={
+        "username": "backupuser",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    client.post("/login", data={
+        "username": "backupuser",
+        "password": "SecurePass1!"
+    })
+    response = client.post("/api/admin/backup")
+    assert response.status_code == 403
+
+def test_backup_script_imports():
+    import backup
+    assert hasattr(backup, "create_backup")
+    assert hasattr(backup, "upload_to_s3")
+    assert hasattr(backup, "list_backups")
+    assert hasattr(backup, "restore_latest")
