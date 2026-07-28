@@ -663,3 +663,62 @@ def test_backup_script_imports():
     assert hasattr(backup, "upload_to_s3")
     assert hasattr(backup, "list_backups")
     assert hasattr(backup, "restore_latest")
+
+def test_system_dashboard_requires_admin(client):
+    client.post("/register", data={
+        "username": "sysuser",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    client.post("/login", data={
+        "username": "sysuser",
+        "password": "SecurePass1!"
+    })
+    response = client.get("/admin/system")
+    assert response.status_code == 403
+
+def test_system_metrics_api_requires_admin(client):
+    client.post("/register", data={
+        "username": "sysuser2",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    client.post("/login", data={
+        "username": "sysuser2",
+        "password": "SecurePass1!"
+    })
+    response = client.get("/admin/system/metrics")
+    assert response.status_code == 403
+
+def test_system_metrics_returns_json(client):
+    from database import get_db
+    client.post("/register", data={
+        "username": "sysadmin",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+    with get_db() as conn:
+        conn.execute("UPDATE users SET is_admin = 1 WHERE username = 'sysadmin'")
+    client.post("/login", data={
+        "username": "sysadmin",
+        "password": "SecurePass1!"
+    })
+    response = client.get("/admin/system/metrics")
+    assert response.status_code == 200
+    data = response.get_json()
+    assert "system" in data
+    assert "database" in data
+    assert "app" in data
+    assert "cpu_percent" in data["system"]
+    assert "memory_percent" in data["system"]
+
+def test_system_metrics_module():
+    from system_metrics import get_system_metrics, get_db_metrics
+    metrics = get_system_metrics()
+    assert "cpu_percent" in metrics
+    assert "memory_percent" in metrics
+    assert "disk_percent" in metrics
+    assert "uptime" in metrics
+    assert 0 <= metrics["cpu_percent"] <= 100
+    assert 0 <= metrics["memory_percent"] <= 100
+

@@ -24,6 +24,8 @@ COPY notifications.py .
 COPY middleware.py .
 COPY password_validator.py .
 COPY backup.py .
+COPY system_metrics.py .
+
 RUN useradd --create-home --shell /bin/bash appuser
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /app/data && chown -R appuser:appuser /app
