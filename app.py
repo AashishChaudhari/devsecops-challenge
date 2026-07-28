@@ -1,3 +1,5 @@
+from system_metrics import get_system_metrics, get_db_metrics
+from collections import deque
 from password_validator import validate_password_strength
 from middleware import SecurityHeadersMiddleware
 from datetime import datetime, timezone
@@ -32,7 +34,9 @@ app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(
     days=app.config["PERMANENT_SESSION_LIFETIME_DAYS"])
 setup_logging()
 log = get_logger(__name__)
-
+# In-memory request tracking (last 1000 requests)
+request_log = deque(maxlen=1000)
+error_log = deque(maxlen=100)
 
 def log_activity(user_id, event, ip=None, user_agent=None):
     """Log user activity to the database."""
@@ -93,14 +97,29 @@ def check_session_expiry():
 
 
 @app.after_request
-def log_request(response):
-    if request.path != "/health":
+def apply_security_headers(response):
+    if request.path != "/health" and request.path != "/admin/system/metrics":
         log.info("request",
-                 method=request.method,
-                 path=request.path,
-                 status=response.status_code,
-                 ip=request.remote_addr
-                 )
+            method=request.method,
+            path=request.path,
+            status=response.status_code,
+            ip=request.remote_addr
+        )
+        request_log.append({
+            "method": request.method,
+            "path": request.path,
+            "status": response.status_code,
+            "ip": request.remote_addr,
+            "time": datetime.now(timezone.utc).isoformat()
+        })
+        if response.status_code >= 500:
+            error_log.append({
+                "method": request.method,
+                "path": request.path,
+                "status": response.status_code,
+                "ip": request.remote_addr,
+                "time": datetime.now(timezone.utc).isoformat()
+            })
     return response
 
 
@@ -953,6 +972,13 @@ def admin_dashboard():
             </form>
         </div>
 
+	<div style="margin:20px 0;padding:16px;border-left:4px solid #2980b9;border-radius:4px">
+            <strong>System monitoring</strong>
+            <a href="/admin/system" style="margin-left:12px;color:#2980b9">
+                View system dashboard →
+            </a>
+        </div>
+
         <h2>Recent Users</h2>
         <table>
             <thead>
@@ -1259,6 +1285,222 @@ def trigger_backup():
         return {"error": "Backup timed out"}, 500
     except Exception as e:
         return {"error": str(e)}, 500
+
+@app.route("/admin/system")
+@admin_required
+def system_dashboard():
+    sys_metrics = get_system_metrics()
+    db_path = os.environ.get("DB_PATH", "app.db")
+    db_metrics = get_db_metrics(db_path)
+
+    with get_db() as conn:
+        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        total_api_keys = conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
+        total_activity = conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
+        failed_logins_24h = conn.execute(
+            """SELECT COUNT(*) FROM activity_log
+               WHERE event = 'login_failed'
+               AND created_at > datetime('now', '-24 hours')"""
+        ).fetchone()[0]
+        new_users_24h = conn.execute(
+            """SELECT COUNT(*) FROM users
+               WHERE created_at > datetime('now', '-24 hours')"""
+        ).fetchone()[0]
+
+    recent_requests = list(request_log)[-20:][::-1]
+    recent_errors = list(error_log)[-10:][::-1]
+
+    total_requests = len(request_log)
+    error_count = sum(1 for r in request_log if r["status"] >= 400)
+    error_rate = round((error_count / total_requests * 100) if total_requests > 0 else 0, 1)
+
+    def status_color(status):
+        if status < 300:
+            return "#27ae60"
+        elif status < 400:
+            return "#f39c12"
+        elif status < 500:
+            return "#e74c3c"
+        return "#8e44ad"
+
+    def gauge_color(percent):
+        if percent < 60:
+            return "#27ae60"
+        elif percent < 80:
+            return "#f39c12"
+        return "#e74c3c"
+
+    requests_html = ""
+    for r in recent_requests:
+        color = status_color(r["status"])
+        requests_html += f"""
+        <tr>
+            <td><span style="background:{color};color:white;padding:2px 6px;border-radius:3px;font-size:11px">{r['status']}</span></td>
+            <td>{r['method']}</td>
+            <td style="font-family:monospace;font-size:12px">{escape(r['path'])}</td>
+            <td style="font-size:12px;color:#666">{r['ip']}</td>
+            <td style="font-size:11px;color:#999">{r['time'][11:19]}</td>
+        </tr>"""
+
+    errors_html = ""
+    for e in recent_errors:
+        errors_html += f"""
+        <tr>
+            <td style="color:#e74c3c">{e['status']}</td>
+            <td>{e['method']}</td>
+            <td style="font-family:monospace;font-size:12px">{escape(e['path'])}</td>
+            <td style="font-size:11px;color:#999">{e['time'][11:19]}</td>
+        </tr>"""
+
+    if not errors_html:
+        errors_html = '<tr><td colspan="4" style="color:#27ae60;text-align:center;padding:16px">No errors — all good! ✅</td></tr>'
+
+    cpu_color = gauge_color(sys_metrics["cpu_percent"])
+    mem_color = gauge_color(sys_metrics["memory_percent"])
+    disk_color = gauge_color(sys_metrics["disk_percent"])
+
+    return f"""
+    <html>
+    <head>
+        <title>System Dashboard</title>
+        <meta http-equiv="refresh" content="30">
+        <style>
+            body {{ font-family:sans-serif;max-width:1000px;margin:40px auto;padding:0 20px;color:#333 }}
+            h1,h2 {{ color:#2d2d2d }}
+            .grid {{ display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:20px 0 }}
+            .card {{ background:#f9f9f9;border-radius:8px;padding:20px;border-left:4px solid #ddd }}
+            .card-value {{ font-size:28px;font-weight:bold;margin:8px 0 }}
+            .card-label {{ font-size:13px;color:#666 }}
+            .gauge {{ height:8px;background:#eee;border-radius:4px;margin:8px 0 }}
+            .gauge-fill {{ height:100%;border-radius:4px;transition:width 0.3s }}
+            table {{ width:100%;border-collapse:collapse;margin-top:12px }}
+            th {{ background:#f5f5f5;padding:8px;text-align:left;border-bottom:2px solid #ddd;font-size:13px }}
+            td {{ padding:8px;border-bottom:1px solid #eee;font-size:13px }}
+            .nav {{ margin-bottom:20px }}
+            .refresh-note {{ font-size:12px;color:#999;margin-top:4px }}
+            .stat-row {{ display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:20px 0 }}
+            .stat-box {{ background:#f5f5f5;border-radius:8px;padding:16px;text-align:center }}
+            .stat-number {{ font-size:24px;font-weight:bold;color:#2980b9 }}
+        </style>
+    </head>
+    <body>
+        <div class="nav">
+            <a href="/admin">← Back to admin</a>
+            <span style="margin:0 10px">|</span>
+            <strong>System Dashboard</strong>
+            <span class="refresh-note">Auto-refreshes every 30 seconds</span>
+        </div>
+
+        <h1>🖥 System Monitor</h1>
+        <p style="color:#666">Uptime: <strong>{sys_metrics['uptime']}</strong> &nbsp;|&nbsp;
+           Last updated: <strong>{sys_metrics['timestamp'][11:19]} UTC</strong></p>
+
+        <h2>System Resources</h2>
+        <div class="grid">
+            <div class="card" style="border-left-color:{cpu_color}">
+                <div class="card-label">CPU Usage</div>
+                <div class="card-value" style="color:{cpu_color}">{sys_metrics['cpu_percent']}%</div>
+                <div class="gauge"><div class="gauge-fill" style="width:{sys_metrics['cpu_percent']}%;background:{cpu_color}"></div></div>
+            </div>
+            <div class="card" style="border-left-color:{mem_color}">
+                <div class="card-label">Memory Usage</div>
+                <div class="card-value" style="color:{mem_color}">{sys_metrics['memory_percent']}%</div>
+                <div class="gauge"><div class="gauge-fill" style="width:{sys_metrics['memory_percent']}%;background:{mem_color}"></div></div>
+                <div style="font-size:12px;color:#666">{sys_metrics['memory_used_mb']}MB / {sys_metrics['memory_total_mb']}MB</div>
+            </div>
+            <div class="card" style="border-left-color:{disk_color}">
+                <div class="card-label">Disk Usage</div>
+                <div class="card-value" style="color:{disk_color}">{sys_metrics['disk_percent']}%</div>
+                <div class="gauge"><div class="gauge-fill" style="width:{sys_metrics['disk_percent']}%;background:{disk_color}"></div></div>
+                <div style="font-size:12px;color:#666">{sys_metrics['disk_used_gb']}GB / {sys_metrics['disk_total_gb']}GB</div>
+            </div>
+        </div>
+
+        <h2>Application Stats</h2>
+        <div class="stat-row">
+            <div class="stat-box">
+                <div class="stat-number">{total_users}</div>
+                <div>Total users</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number" style="color:#27ae60">{new_users_24h}</div>
+                <div>New users (24h)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number" style="color:#{'e74c3c' if failed_logins_24h > 10 else '27ae60'}">{failed_logins_24h}</div>
+                <div>Failed logins (24h)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number">{total_api_keys}</div>
+                <div>Active API keys</div>
+            </div>
+        </div>
+
+        <div class="stat-row">
+            <div class="stat-box">
+                <div class="stat-number">{total_requests}</div>
+                <div>Requests (since restart)</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number" style="color:#{'e74c3c' if error_rate > 5 else '27ae60'}">{error_rate}%</div>
+                <div>Error rate</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number">{db_metrics['size_kb']}KB</div>
+                <div>Database size</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-number">{total_activity}</div>
+                <div>Activity events</div>
+            </div>
+        </div>
+
+        <h2>Recent Requests</h2>
+        <table>
+            <thead>
+                <tr><th>Status</th><th>Method</th><th>Path</th><th>IP</th><th>Time</th></tr>
+            </thead>
+            <tbody>{requests_html if requests_html else '<tr><td colspan="5" style="text-align:center;padding:16px;color:#999">No requests tracked yet</td></tr>'}</tbody>
+        </table>
+
+        <h2>Recent Errors</h2>
+        <table>
+            <thead>
+                <tr><th>Status</th><th>Method</th><th>Path</th><th>Time</th></tr>
+            </thead>
+            <tbody>{errors_html}</tbody>
+        </table>
+    </body>
+    </html>
+    """
+
+
+@app.route("/admin/system/metrics")
+@admin_required
+def system_metrics_api():
+    """JSON endpoint for system metrics — useful for external monitoring."""
+    sys_metrics = get_system_metrics()
+    db_path = os.environ.get("DB_PATH", "app.db")
+    db_metrics = get_db_metrics(db_path)
+
+    with get_db() as conn:
+        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        failed_logins_24h = conn.execute(
+            """SELECT COUNT(*) FROM activity_log
+               WHERE event = 'login_failed'
+               AND created_at > datetime('now', '-24 hours')"""
+        ).fetchone()[0]
+
+    return {
+        "system": sys_metrics,
+        "database": db_metrics,
+        "app": {
+            "total_users": total_users,
+            "failed_logins_24h": failed_logins_24h,
+            "requests_tracked": len(request_log),
+            "errors_tracked": len(error_log)
+        }
+    }, 200
 
 init_db()
 

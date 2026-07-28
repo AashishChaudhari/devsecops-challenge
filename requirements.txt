@@ -36,6 +36,9 @@ pip-requirements-parser==32.0.1
 pip_audit==2.10.1
 platformdirs==4.10.0
 pluggy==1.6.0
+prometheus_client==0.26.0
+prometheus_flask_exporter==0.23.2
+psutil==7.2.2
 py-serializable==2.1.0
 pycodestyle==2.14.0
 Pygments==2.20.0
