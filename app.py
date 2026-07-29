@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from system_metrics import get_system_metrics, get_db_metrics
 from collections import deque
 from password_validator import validate_password_strength
@@ -5,6 +6,7 @@ from middleware import SecurityHeadersMiddleware
 from datetime import datetime, timezone
 from werkzeug.middleware.proxy_fix import ProxyFix
 from database import init_db, get_db
+import uuid
 import re
 import secrets
 import os
@@ -37,6 +39,8 @@ log = get_logger(__name__)
 # In-memory request tracking (last 1000 requests)
 request_log = deque(maxlen=1000)
 error_log = deque(maxlen=100)
+request_id_var = ContextVar("request_id", default="")
+
 
 def log_activity(user_id, event, ip=None, user_agent=None):
     """Log user activity to the database."""
@@ -48,9 +52,11 @@ def log_activity(user_id, event, ip=None, user_agent=None):
     except Exception as e:
         log.error("activity_log_failed", error=str(e))
 
+
 def admin_required(f):
     """Decorator that requires admin role."""
     from functools import wraps
+
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if "user_id" not in session:
@@ -62,12 +68,13 @@ def admin_required(f):
             ).fetchone()
         if not row or not row["is_admin"]:
             log.warning("unauthorized_admin_access",
-                user_id=session["user_id"],
-                ip=request.remote_addr
-            )
+                        user_id=session["user_id"],
+                        ip=request.remote_addr
+                        )
             return {"error": "Admin access required"}, 403
         return f(*args, **kwargs)
     return decorated_function
+
 
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.wsgi_app = SecurityHeadersMiddleware(app.wsgi_app)
@@ -81,31 +88,38 @@ limiter = Limiter(
 
 
 @app.before_request
-def check_session_expiry():
+def before_each_request():
+    # Generate unique request ID
+    req_id = str(uuid.uuid4())[:8]
+    request_id_var.set(req_id)
+
+    # Session expiry check
     if "user_id" in session:
         last_active = session.get("last_active")
         now = datetime.now(timezone.utc).isoformat()
-
         if last_active:
             last_active_dt = datetime.fromisoformat(last_active)
-            # Force logout after 30 days regardless of cookie
             if (datetime.now(timezone.utc) - last_active_dt).days >= 30:
                 session.clear()
                 return redirect(url_for("login_page"))
-
         session["last_active"] = now
 
 
 @app.after_request
 def apply_security_headers(response):
+    req_id = request_id_var.get()
+    response.headers["X-Request-ID"] = req_id
+
     if request.path != "/health" and request.path != "/admin/system/metrics":
         log.info("request",
-            method=request.method,
-            path=request.path,
-            status=response.status_code,
-            ip=request.remote_addr
-        )
+                 request_id=req_id,
+                 method=request.method,
+                 path=request.path,
+                 status=response.status_code,
+                 ip=request.remote_addr
+                 )
         request_log.append({
+            "request_id": req_id,
             "method": request.method,
             "path": request.path,
             "status": response.status_code,
@@ -114,6 +128,7 @@ def apply_security_headers(response):
         })
         if response.status_code >= 500:
             error_log.append({
+                "request_id": req_id,
                 "method": request.method,
                 "path": request.path,
                 "status": response.status_code,
@@ -131,7 +146,49 @@ def home():
 @app.route("/health")
 @limiter.exempt
 def health():
-    return {"status": "ok"}
+    checks = {}
+    overall = "ok"
+
+    # Check database
+    try:
+        with get_db() as conn:
+            conn.execute("SELECT 1").fetchone()
+        checks["database"] = "ok"
+    except Exception as e:
+        checks["database"] = f"error: {str(e)}"
+        overall = "degraded"
+
+    # Check disk space
+    try:
+        import psutil
+        disk = psutil.disk_usage("/")
+        if disk.percent > 90:
+            checks["disk"] = f"warning: {disk.percent}% used"
+            overall = "degraded"
+        else:
+            checks["disk"] = f"ok ({disk.percent}% used)"
+    except Exception:
+        checks["disk"] = "unknown"
+
+    # Check memory
+    try:
+        import psutil
+        memory = psutil.virtual_memory()
+        if memory.percent > 90:
+            checks["memory"] = f"warning: {memory.percent}% used"
+            overall = "degraded"
+        else:
+            checks["memory"] = f"ok ({memory.percent}% used)"
+    except Exception:
+        checks["memory"] = "unknown"
+
+    status_code = 200 if overall == "ok" else 503
+    return {
+        "status": overall,
+        "checks": checks,
+        "version": "1.0.0",
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }, status_code
 
 
 @app.route("/register", methods=["GET"])
@@ -381,7 +438,7 @@ def dashboard():
         <p><a href="/notes">My notes</a></p>
         <p><a href="/change-password">Change password</a></p>
         <p><a href="/api/profile">View profile (JSON)</a></p>
-	{twofa_link}
+        {twofa_link}
         <p><a href="/delete-account-page">Delete account</a></p>
         <a href="/logout">Log out</a>
     </body>
@@ -864,12 +921,14 @@ def api_activity():
         ]
     }, 200
 
+
 @app.route("/admin")
 @admin_required
 def admin_dashboard():
     with get_db() as conn:
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        total_admins = conn.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()[0]
+        total_admins = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE is_admin = 1").fetchone()[0]
         recent_users = conn.execute(
             """SELECT id, username, email, is_admin, created_at, last_login
                FROM users ORDER BY created_at DESC LIMIT 10"""
@@ -880,12 +939,15 @@ def admin_dashboard():
                JOIN users u ON a.user_id = u.id
                ORDER BY a.created_at DESC LIMIT 20"""
         ).fetchall()
-        total_api_keys = conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
-        total_activity = conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
+        total_api_keys = conn.execute(
+            "SELECT COUNT(*) FROM api_keys").fetchone()[0]
+        total_activity = conn.execute(
+            "SELECT COUNT(*) FROM activity_log").fetchone()[0]
 
     users_html = ""
     for u in recent_users:
-        admin_badge = '<span style="background:#e74c3c;color:white;padding:2px 6px;border-radius:4px;font-size:11px">ADMIN</span>' if u["is_admin"] else ""
+        admin_badge = '<span style="background:#e74c3c;color:white;padding:2px 6px;border-radius:4px;font-size:11px">ADMIN</span>' if u[
+            "is_admin"] else ""
         users_html += f"""
         <tr>
             <td>{u['id']}</td>
@@ -972,7 +1034,7 @@ def admin_dashboard():
             </form>
         </div>
 
-	<div style="margin:20px 0;padding:16px;border-left:4px solid #2980b9;border-radius:4px">
+        <div style="margin:20px 0;padding:16px;border-left:4px solid #2980b9;border-radius:4px">
             <strong>System monitoring</strong>
             <a href="/admin/system" style="margin-left:12px;color:#2980b9">
                 View system dashboard →
@@ -998,6 +1060,7 @@ def admin_dashboard():
     </html>
     """
 
+
 @app.route("/admin/users/<int:user_id>/toggle-admin")
 @admin_required
 def toggle_admin(user_id):
@@ -1021,13 +1084,14 @@ def toggle_admin(user_id):
         )
 
     log.info("admin_toggle",
-        admin_id=session["user_id"],
-        target_user_id=user_id,
-        new_status=new_status,
-        ip=request.remote_addr
-    )
+             admin_id=session["user_id"],
+             target_user_id=user_id,
+             new_status=new_status,
+             ip=request.remote_addr
+             )
     log_activity(session["user_id"], "admin_toggle", ip=request.remote_addr)
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/api/admin/stats")
 @csrf.exempt
@@ -1035,8 +1099,10 @@ def toggle_admin(user_id):
 def api_admin_stats():
     with get_db() as conn:
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        total_api_keys = conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
-        total_activity = conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
+        total_api_keys = conn.execute(
+            "SELECT COUNT(*) FROM api_keys").fetchone()[0]
+        total_activity = conn.execute(
+            "SELECT COUNT(*) FROM activity_log").fetchone()[0]
         recent_failed_logins = conn.execute(
             """SELECT COUNT(*) FROM activity_log
                WHERE event = 'login_failed'
@@ -1049,6 +1115,7 @@ def api_admin_stats():
         "total_activity_events": total_activity,
         "failed_logins_last_24h": recent_failed_logins
     }, 200
+
 
 @app.route("/2fa/setup")
 def setup_2fa():
@@ -1115,6 +1182,7 @@ def setup_2fa():
     </html>
     """
 
+
 @app.route("/2fa/verify-setup", methods=["POST"])
 @limiter.limit("5 per minute")
 def verify_2fa_setup():
@@ -1153,9 +1221,9 @@ def verify_2fa_setup():
         )
 
     log.info("2fa_enabled",
-        user_id=session["user_id"],
-        ip=request.remote_addr
-    )
+             user_id=session["user_id"],
+             ip=request.remote_addr
+             )
     log_activity(session["user_id"], "2fa_enabled", ip=request.remote_addr)
 
     return f"""
@@ -1168,6 +1236,7 @@ def verify_2fa_setup():
     </body>
     </html>
     """
+
 
 @app.route("/2fa/challenge")
 def two_fa_challenge():
@@ -1193,6 +1262,7 @@ def two_fa_challenge():
     </html>
     """
 
+
 @app.route("/2fa/challenge", methods=["POST"])
 @limiter.limit("5 per minute")
 def verify_2fa_challenge():
@@ -1214,9 +1284,9 @@ def verify_2fa_challenge():
     totp = pyotp.TOTP(user["totp_secret"])
     if not totp.verify(code, valid_window=1):
         log.warning("2fa_failed",
-            user_id=user_id,
-            ip=request.remote_addr
-        )
+                    user_id=user_id,
+                    ip=request.remote_addr
+                    )
         return redirect(url_for("two_fa_challenge"))
 
     # 2FA passed — complete login
@@ -1226,11 +1296,12 @@ def verify_2fa_challenge():
     session["username"] = user["username"]
 
     log.info("2fa_login_success",
-        user_id=user["id"],
-        ip=request.remote_addr
-    )
+             user_id=user["id"],
+             ip=request.remote_addr
+             )
     log_activity(user["id"], "2fa_login_success", ip=request.remote_addr)
     return redirect(url_for("dashboard"))
+
 
 @app.route("/2fa/disable", methods=["POST"])
 @limiter.limit("3 per hour")
@@ -1245,7 +1316,8 @@ def disable_2fa():
             (session["user_id"],)
         ).fetchone()
 
-    if not row or not bcrypt.checkpw(password.encode("utf-8"), row["password_hash"]):
+    if not row or not bcrypt.checkpw(
+            password.encode("utf-8"), row["password_hash"]):
         return {"error": "Incorrect password"}, 401
 
     with get_db() as conn:
@@ -1255,11 +1327,12 @@ def disable_2fa():
         )
 
     log.info("2fa_disabled",
-        user_id=session["user_id"],
-        ip=request.remote_addr
-    )
+             user_id=session["user_id"],
+             ip=request.remote_addr
+             )
     log_activity(session["user_id"], "2fa_disabled", ip=request.remote_addr)
     return redirect(url_for("dashboard"))
+
 
 @app.route("/api/admin/backup", methods=["POST"])
 @csrf.exempt
@@ -1275,16 +1348,18 @@ def trigger_backup():
         )
         if result.returncode == 0:
             log.info("manual_backup_triggered",
-                user_id=session["user_id"],
-                ip=request.remote_addr
-            )
-            return {"message": "Backup completed successfully", "output": result.stdout}, 200
+                     user_id=session["user_id"],
+                     ip=request.remote_addr
+                     )
+            return {"message": "Backup completed successfully",
+                    "output": result.stdout}, 200
         else:
             return {"error": "Backup failed", "output": result.stderr}, 500
     except subprocess.TimeoutExpired:
         return {"error": "Backup timed out"}, 500
     except Exception as e:
         return {"error": str(e)}, 500
+
 
 @app.route("/admin/system")
 @admin_required
@@ -1295,8 +1370,10 @@ def system_dashboard():
 
     with get_db() as conn:
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        total_api_keys = conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
-        total_activity = conn.execute("SELECT COUNT(*) FROM activity_log").fetchone()[0]
+        total_api_keys = conn.execute(
+            "SELECT COUNT(*) FROM api_keys").fetchone()[0]
+        total_activity = conn.execute(
+            "SELECT COUNT(*) FROM activity_log").fetchone()[0]
         failed_logins_24h = conn.execute(
             """SELECT COUNT(*) FROM activity_log
                WHERE event = 'login_failed'
@@ -1312,7 +1389,8 @@ def system_dashboard():
 
     total_requests = len(request_log)
     error_count = sum(1 for r in request_log if r["status"] >= 400)
-    error_rate = round((error_count / total_requests * 100) if total_requests > 0 else 0, 1)
+    error_rate = round((error_count / total_requests * 100)
+                       if total_requests > 0 else 0, 1)
 
     def status_color(status):
         if status < 300:
@@ -1333,6 +1411,7 @@ def system_dashboard():
     requests_html = ""
     for r in recent_requests:
         color = status_color(r["status"])
+        req_id = r.get('request_id', '—')
         requests_html += f"""
         <tr>
             <td><span style="background:{color};color:white;padding:2px 6px;border-radius:3px;font-size:11px">{r['status']}</span></td>
@@ -1391,7 +1470,7 @@ def system_dashboard():
             <span class="refresh-note">Auto-refreshes every 30 seconds</span>
         </div>
 
-        <h1>🖥 System Monitor</h1>
+        <h1>System Monitor</h1>
         <p style="color:#666">Uptime: <strong>{sys_metrics['uptime']}</strong> &nbsp;|&nbsp;
            Last updated: <strong>{sys_metrics['timestamp'][11:19]} UTC</strong></p>
 
@@ -1458,7 +1537,7 @@ def system_dashboard():
         <h2>Recent Requests</h2>
         <table>
             <thead>
-                <tr><th>Status</th><th>Method</th><th>Path</th><th>IP</th><th>Time</th></tr>
+                <tr><th>ID</th><th>Status</th><th>Method</th><th>Path</th><th>IP</th><th>Time</th></tr>
             </thead>
             <tbody>{requests_html if requests_html else '<tr><td colspan="5" style="text-align:center;padding:16px;color:#999">No requests tracked yet</td></tr>'}</tbody>
         </table>
@@ -1501,6 +1580,18 @@ def system_metrics_api():
             "errors_tracked": len(error_log)
         }
     }, 200
+
+
+@app.route("/.well-known/security.txt")
+def security_txt():
+    content = """Contact: mailto:chaudhariaashish18@gmail.com
+Expires: 2027-01-01T00:00:00.000Z
+Preferred-Languages: en
+Canonical: https://aashishchaudhari.duckdns.org/.well-known/security.txt
+Policy: https://github.com/AashishChaudhari/devsecops-challenge/blob/main/SECURITY.md
+"""
+    return content, 200, {"Content-Type": "text/plain"}
+
 
 init_db()
 
