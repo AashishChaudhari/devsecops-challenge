@@ -722,3 +722,27 @@ def test_system_metrics_module():
     assert 0 <= metrics["cpu_percent"] <= 100
     assert 0 <= metrics["memory_percent"] <= 100
 
+def test_health_check_includes_dependencies(client):
+    response = client.get("/health")
+    assert response.status_code in [200, 503]
+    data = response.get_json()
+    assert "status" in data
+    assert "checks" in data
+    assert "database" in data["checks"]
+    assert "timestamp" in data
+
+def test_health_check_database_ok(client):
+    response = client.get("/health")
+    data = response.get_json()
+    assert data["checks"]["database"] == "ok"
+
+def test_request_id_in_response_header(client):
+    response = client.get("/health")
+    assert "X-Request-ID" in response.headers
+    assert len(response.headers["X-Request-ID"]) == 8
+
+def test_security_txt_exists(client):
+    response = client.get("/.well-known/security.txt")
+    assert response.status_code == 200
+    assert b"Contact:" in response.data
+    assert b"Expires:" in response.data
