@@ -746,3 +746,105 @@ def test_security_txt_exists(client):
     assert response.status_code == 200
     assert b"Contact:" in response.data
     assert b"Expires:" in response.data
+
+def test_forgot_password_page_loads(client):
+    response = client.get("/forgot-password")
+    assert response.status_code == 200
+    assert b"Forgot Password" in response.data
+
+def test_forgot_password_unknown_email_returns_success(client):
+    """Should always return success to prevent user enumeration."""
+    response = client.post("/forgot-password", data={
+        "email": "nonexistent@example.com"
+    })
+    assert response.status_code == 200
+    assert b"Check your email" in response.data
+
+def test_reset_password_invalid_token(client):
+    response = client.get("/reset-password/invalidtoken123")
+    assert response.status_code == 400
+    assert b"Invalid link" in response.data
+
+def test_reset_password_flow(client):
+    import hashlib
+    from database import get_db
+    from datetime import datetime, timezone, timedelta
+
+    client.post("/register", data={
+        "username": "resetuser",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT id FROM users WHERE username = 'resetuser'"
+        ).fetchone()
+        conn.execute(
+            "UPDATE users SET email = 'reset@example.com' WHERE id = ?",
+            (user["id"],)
+        )
+
+    import secrets
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+               VALUES (?, ?, ?)""",
+            (user["id"], token_hash, expires_at)
+        )
+
+    response = client.get(f"/reset-password/{raw_token}")
+    assert response.status_code == 200
+    assert b"Reset Your Password" in response.data
+
+    response = client.post(f"/reset-password/{raw_token}", data={
+        "new_password": "NewSecurePass2@",
+        "confirm_password": "NewSecurePass2@"
+    })
+    assert response.status_code == 200
+    assert b"Password Reset Successful" in response.data
+
+def test_reset_token_cannot_be_reused(client):
+    import hashlib
+    from database import get_db
+    from datetime import datetime, timezone, timedelta
+    import secrets
+
+    client.post("/register", data={
+        "username": "resetuser2",
+        "password": "SecurePass1!",
+        "confirm_password": "SecurePass1!"
+    })
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT id FROM users WHERE username = 'resetuser2'"
+        ).fetchone()
+
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+               VALUES (?, ?, ?)""",
+            (user["id"], token_hash, expires_at)
+        )
+
+    # Use token once
+    client.post(f"/reset-password/{raw_token}", data={
+        "new_password": "NewSecurePass2@",
+        "confirm_password": "NewSecurePass2@"
+    })
+
+    # Try to use again
+    response = client.post(f"/reset-password/{raw_token}", data={
+        "new_password": "AnotherPass3#",
+        "confirm_password": "AnotherPass3#"
+    })
+    assert response.status_code == 400

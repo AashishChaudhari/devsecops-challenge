@@ -1,3 +1,4 @@
+from mailer import send_password_reset_email
 from contextvars import ContextVar
 from system_metrics import get_system_metrics, get_db_metrics
 from collections import deque
@@ -319,6 +320,7 @@ def login_page():
             <button type="submit">Log in</button>
         </form>
         <p>Don't have an account? <a href="/register">Register</a></p>
+    	<p><a href="/forgot-password" style="color:#999;font-size:13px">Forgot your password?</a></p>
     </body>
     </html>
     """
@@ -1592,6 +1594,217 @@ Policy: https://github.com/AashishChaudhari/devsecops-challenge/blob/main/SECURI
 """
     return content, 200, {"Content-Type": "text/plain"}
 
+@app.route("/forgot-password", methods=["GET"])
+def forgot_password_page():
+    token = generate_csrf()
+    return f"""
+    <html>
+    <head><title>Forgot Password</title></head>
+    <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+        <h2>Forgot Password</h2>
+        <p>Enter your email address and we'll send you a reset link.</p>
+        <form action="/forgot-password" method="post">
+            <input type="hidden" name="csrf_token" value="{token}">
+            <label>Email address:</label><br>
+            <input type="email" name="email" required
+                style="width:100%;padding:8px;margin:8px 0;box-sizing:border-box;border:1px solid #ddd;border-radius:6px"><br><br>
+            <button type="submit"
+                style="width:100%;padding:10px;background:#2980b9;color:white;border:none;border-radius:6px;cursor:pointer">
+                Send reset link
+            </button>
+        </form>
+        <p><a href="/login-page">Back to login</a></p>
+    </body>
+    </html>
+    """
+
+@app.route("/forgot-password", methods=["POST"])
+@limiter.limit("3 per hour")
+def forgot_password():
+    email = request.form.get("email", "").strip().lower()
+
+    if not email or "@" not in email:
+        return {"error": "Valid email required"}, 400
+
+    # Always show success even if email not found — prevents user enumeration
+    success_response = f"""
+    <html>
+    <head><title>Reset Link Sent</title></head>
+    <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+        <h2>Check your email</h2>
+        <p>If an account exists for <strong>{escape(email)}</strong>,
+           we've sent a password reset link.</p>
+        <p style="color:#666;font-size:13px">The link expires in 1 hour.</p>
+        <a href="/login-page">Back to login</a>
+    </body>
+    </html>
+    """
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT id, username, email FROM users WHERE email = ?",
+            (email,)
+        ).fetchone()
+
+    if not user:
+        return success_response
+
+    # Generate secure token
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    # Invalidate any existing tokens for this user
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE password_reset_tokens SET used = 1 WHERE user_id = ?",
+            (user["id"],)
+        )
+        conn.execute(
+            """INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+               VALUES (?, ?, ?)""",
+            (user["id"], token_hash, expires_at)
+        )
+
+    sent = send_password_reset_email(user["email"], user["username"], raw_token)
+    log.info("password_reset_requested",
+        user_id=user["id"],
+        email_sent=sent,
+        ip=request.remote_addr
+    )
+    log_activity(user["id"], "password_reset_requested", ip=request.remote_addr)
+
+    return success_response
+
+@app.route("/reset-password/<token>", methods=["GET"])
+def reset_password_page(token):
+    # Validate token
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+
+    with get_db() as conn:
+        row = conn.execute(
+            """SELECT id, user_id, expires_at, used
+               FROM password_reset_tokens
+               WHERE token_hash = ?""",
+            (token_hash,)
+        ).fetchone()
+
+    if not row:
+        return """
+        <html><body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+            <h2>Invalid link</h2>
+            <p>This reset link is invalid or has already been used.</p>
+            <a href="/forgot-password">Request a new link</a>
+        </body></html>
+        """, 400
+
+    if row["used"]:
+        return """
+        <html><body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+            <h2>Link already used</h2>
+            <p>This reset link has already been used.</p>
+            <a href="/forgot-password">Request a new link</a>
+        </body></html>
+        """, 400
+
+    expires_at = datetime.fromisoformat(row["expires_at"])
+    if datetime.now(timezone.utc) > expires_at:
+        return """
+        <html><body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+            <h2>Link expired</h2>
+            <p>This reset link has expired.</p>
+            <a href="/forgot-password">Request a new link</a>
+        </body></html>
+        """, 400
+
+    csrf_token = generate_csrf()
+    return f"""
+    <html>
+    <head><title>Reset Password</title></head>
+    <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+        <h2>Reset Your Password</h2>
+        <form action="/reset-password/{escape(token)}" method="post">
+            <input type="hidden" name="csrf_token" value="{csrf_token}">
+            <label>New password:</label><br>
+            <input type="password" name="new_password" required minlength="8"
+                style="width:100%;padding:8px;margin:8px 0;box-sizing:border-box;border:1px solid #ddd;border-radius:6px"><br>
+            <label>Confirm new password:</label><br>
+            <input type="password" name="confirm_password" required minlength="8"
+                style="width:100%;padding:8px;margin:8px 0;box-sizing:border-box;border:1px solid #ddd;border-radius:6px"><br><br>
+            <button type="submit"
+                style="width:100%;padding:10px;background:#27ae60;color:white;border:none;border-radius:6px;cursor:pointer">
+                Reset Password
+            </button>
+        </form>
+    </body>
+    </html>
+    """
+
+@app.route("/reset-password/<token>", methods=["POST"])
+@limiter.limit("5 per hour")
+def reset_password(token):
+    new_password = request.form.get("new_password", "")
+    confirm_password = request.form.get("confirm_password", "")
+
+    if new_password != confirm_password:
+        return {"error": "Passwords do not match"}, 400
+
+    is_valid, errors = validate_password_strength(new_password)
+    if not is_valid:
+        return {"error": errors[0]}, 400
+
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+
+    with get_db() as conn:
+        row = conn.execute(
+            """SELECT id, user_id, expires_at, used
+               FROM password_reset_tokens
+               WHERE token_hash = ?""",
+            (token_hash,)
+        ).fetchone()
+
+    if not row or row["used"]:
+        return {"error": "Invalid or already used reset link"}, 400
+
+    expires_at = datetime.fromisoformat(row["expires_at"])
+    if datetime.now(timezone.utc) > expires_at:
+        return {"error": "Reset link has expired"}, 400
+
+    # Hash new password
+    new_hash = bcrypt.hashpw(new_password.encode("utf-8"), bcrypt.gensalt())
+
+    with get_db() as conn:
+        # Update password
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (new_hash, row["user_id"])
+        )
+        # Mark token as used
+        conn.execute(
+            "UPDATE password_reset_tokens SET used = 1 WHERE id = ?",
+            (row["id"],)
+        )
+
+    log.info("password_reset_complete",
+        user_id=row["user_id"],
+        ip=request.remote_addr
+    )
+    log_activity(row["user_id"], "password_reset_complete", ip=request.remote_addr)
+
+    return f"""
+    <html>
+    <head><title>Password Reset</title></head>
+    <body style="font-family:sans-serif;max-width:400px;margin:80px auto;padding:0 20px">
+        <h2>✅ Password Reset Successful</h2>
+        <p>Your password has been updated. You can now log in with your new password.</p>
+        <a href="/login-page"
+           style="display:inline-block;padding:10px 20px;background:#2980b9;color:white;
+                  text-decoration:none;border-radius:6px">
+            Log in
+        </a>
+    </body>
+    </html>
+    """
 
 init_db()
 
